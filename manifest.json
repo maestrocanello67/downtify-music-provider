@@ -1,0 +1,11 @@
+{
+  "type": "music",
+  "domain": "downtify",
+  "stage": "stable",
+  "name": "Downtify",
+  "description": "Search YouTube Music, download tracks/albums via a self-hosted Downtify instance and add them to your library.",
+  "codeowners": [],
+  "requirements": [],
+  "documentation": "https://github.com/henriquesebastiao/downtify",
+  "multi_instance": true
+}

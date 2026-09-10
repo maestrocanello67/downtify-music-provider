@@ -1,0 +1,1284 @@
+"""
+Downtify Music Provider for Music Assistant.
+
+Downtify (https://github.com/henriquesebastiao/downtify) is a self-hosted
+service that resolves track/album metadata from YouTube Music and downloads
+audio via yt-dlp. This provider lets you search Downtify's catalog (songs and
+albums), and adds a "download" step when a track/album is added to the Music
+Assistant library: the file is fetched from Downtify and served locally from
+then on.
+
+This requires Downtify's own '/downloads' volume to also be mounted (usually
+read-only) somewhere inside the Music Assistant container - see the
+'library_path' config entry.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
+from music_assistant_models.enums import (
+    AlbumType,
+    ConfigEntryType,
+    ContentType,
+    ImageType,
+    MediaType,
+    ProviderFeature,
+    ProviderType,
+    StreamType,
+)
+from music_assistant_models.errors import MediaNotFoundError, UnsupportedFeaturedException
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    AudioFormat,
+    ItemMapping,
+    MediaItemImage,
+    MediaItemMetadata,
+    MediaItemType,
+    ProviderMapping,
+    SearchResults,
+    Track,
+)
+from music_assistant_models.streamdetails import StreamDetails
+from music_assistant_models.unique_list import UniqueList
+
+from music_assistant.helpers.util import parse_title_and_version
+from music_assistant.models.music_provider import MusicProvider
+
+from .client import DowntifyClient, DowntifyError, YOUTUBE_WATCH_URL
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from music_assistant_models.config_entries import ProviderConfig
+    from music_assistant_models.provider import ProviderManifest
+
+    from music_assistant.mass import MusicAssistant
+    from music_assistant.models import ProviderInstanceType
+
+
+CONF_BASE_URL = "base_url"
+CONF_LIBRARY_PATH = "library_path"
+CONF_SYNC_AFTER_DOWNLOAD = "sync_after_download"
+CONF_SYNC_PROVIDERS = "sync_providers"
+CONF_SYNC_DELAY_SECONDS = "sync_delay_seconds"
+DEFAULT_SYNC_DELAY_SECONDS = 5
+
+# cache categories used to persist our own "library index" (song/album id ->
+# metadata + downloaded-file info) across restarts, since Downtify's catalog
+# (all of YouTube Music) is vastly larger than what the user has downloaded.
+_CACHE_CATEGORY_TRACKS = 1
+_CACHE_CATEGORY_ALBUMS = 2
+# song_id -> album_id, learned whenever an album's tracklist is resolved (e.g.
+# to build a play queue). Lets playback of an as-yet-undownloaded track detect
+# it belongs to an album and fetch the whole release in one go, instead of
+# falling back to a track-by-track download that can drift to the wrong
+# release for compilations/"best of" albums. This is just a playback-time
+# hint, not core library data, so it isn't marked persistent.
+_CACHE_CATEGORY_TRACK_ALBUM_MAP = 3
+_INDEX_KEY = "library"
+# the index entries are marked persistent=True so they survive cache clears;
+# the expiration is just a long backstop, not a real TTL.
+_INDEX_EXPIRATION = 10 * 365 * 24 * 3600
+_TRACK_ALBUM_MAP_EXPIRATION = 24 * 3600
+
+SUPPORTED_FEATURES = {
+    ProviderFeature.SEARCH,
+    ProviderFeature.LIBRARY_TRACKS,
+    ProviderFeature.LIBRARY_ALBUMS,
+    ProviderFeature.LIBRARY_TRACKS_EDIT,
+    ProviderFeature.LIBRARY_ALBUMS_EDIT,
+    ProviderFeature.ARTIST_ALBUMS,
+    ProviderFeature.ARTIST_TRACKS,
+    ProviderFeature.ARTIST_TOPTRACKS,
+    ProviderFeature.ARTIST_TOPALBUMS,
+    ProviderFeature.SIMILAR_ARTISTS,
+}
+
+
+async def setup(
+    mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
+) -> ProviderInstanceType:
+    """Initialize provider(instance) with given configuration."""
+    return DowntifyProvider(mass, manifest, config, SUPPORTED_FEATURES)
+
+
+def _sync_target_options(mass: MusicAssistant) -> list[ConfigValueOption]:
+    """List other music providers that support a library sync, for the sync-targets picker.
+
+    Built dynamically from currently loaded providers so the dropdown always
+    reflects reality (e.g. the 'Filesystem (local disk)' instance(s) actually
+    configured), rather than a hardcoded/stale list.
+    """
+    options = [
+        ConfigValueOption(title=provider.name, value=provider.instance_id)
+        for provider in mass.get_providers(ProviderType.MUSIC)
+        if provider.domain != "downtify"
+        and (
+            ProviderFeature.LIBRARY_TRACKS in provider.supported_features
+            or ProviderFeature.LIBRARY_ALBUMS in provider.supported_features
+        )
+    ]
+    return sorted(options, key=lambda option: str(option.title))
+
+
+def _parse_release_date(value: Any) -> datetime | None:
+    """Parse Downtify's year/release_date fields into a datetime, if possible."""
+    text = str(value or "").strip()
+    if len(text) >= 4 and text[:4].isdigit():
+        try:
+            return datetime(int(text[:4]), 1, 1)
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_int(value: Any) -> int | None:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed
+
+
+def _release_type_version_hint(song_or_album: dict[str, Any]) -> str:
+    """Mirror filesystem_local's own tag-based version fallback (see
+    `music_assistant.helpers.tags.AudioTags.version`): a release classified
+    as "live" implies every track's version is "Live", even when the word
+    isn't spelled out in the title itself."""
+    release_type = str(song_or_album.get("release_type") or "").lower()
+    return "Live" if "live" in release_type else ""
+
+
+class DowntifyProvider(MusicProvider):
+    """Music provider that bridges Music Assistant to a self-hosted Downtify instance."""
+
+    _client: DowntifyClient
+    _library_path: str
+
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        """Return Config entries to setup this provider."""
+        return (
+            ConfigEntry(
+                key=CONF_BASE_URL,
+                type=ConfigEntryType.STRING,
+                label="Downtify server URL",
+                default_value="http://downtify:8000",
+                required=True,
+                description="Base URL of your Downtify instance (the service that resolves "
+                "and downloads tracks from YouTube Music).",
+            ),
+            ConfigEntry(
+                key=CONF_LIBRARY_PATH,
+                type=ConfigEntryType.STRING,
+                label="Downloads path (as seen by Music Assistant)",
+                default_value="/downtify-downloads",
+                required=True,
+                description="Absolute path, inside this Music Assistant container, where "
+                "Downtify's downloaded files appear. This must be the same underlying "
+                "folder as Downtify's own '/downloads' mount.",
+                advanced=True,
+            ),
+            ConfigEntry(
+                key=CONF_SYNC_AFTER_DOWNLOAD,
+                type=ConfigEntryType.BOOLEAN,
+                label="Trigger a library sync after each download",
+                default_value=False,
+                required=False,
+                description="After a track or album finishes downloading, trigger a library "
+                "sync of the provider(s) selected below - e.g. a 'Filesystem (local disk)' "
+                "provider pointed at the same folder - so the new file(s) show up there soon "
+                "after, instead of waiting for its next scheduled sync.",
+            ),
+            ConfigEntry(
+                key=CONF_SYNC_PROVIDERS,
+                type=ConfigEntryType.STRING,
+                multi_value=True,
+                label="Provider(s) to sync after download",
+                default_value=[],
+                required=False,
+                options=_sync_target_options(self.mass),
+                depends_on=CONF_SYNC_AFTER_DOWNLOAD,
+                description="Which other provider instance(s) to sync (tracks + albums) after "
+                "each download completes. Typically the 'Filesystem (local disk)' provider "
+                "that points at the same folder as this provider's 'Downloads path' setting.",
+            ),
+            ConfigEntry(
+                key=CONF_SYNC_DELAY_SECONDS,
+                type=ConfigEntryType.INTEGER,
+                label="Delay before triggering sync (seconds)",
+                default_value=DEFAULT_SYNC_DELAY_SECONDS,
+                required=False,
+                depends_on=CONF_SYNC_AFTER_DOWNLOAD,
+                description="Wait this many seconds after a download completes before "
+                "triggering the sync above. Triggering it immediately can race the other "
+                "provider's own library scan against ours, since both may end up trying to "
+                "match/insert the very same new tracks into the library at the same time - "
+                "occasionally causing duplicate or dropped entries. A burst of several "
+                "downloads only triggers one sync, timed from the last one.",
+                advanced=True,
+            ),
+        )
+
+    async def handle_async_init(self) -> None:
+        """Handle async initialization of the provider."""
+        base_url = str(self.config.get_value(CONF_BASE_URL)).rstrip("/")
+        self._library_path = str(self.config.get_value(CONF_LIBRARY_PATH))
+        self._client = DowntifyClient(self.mass.http_session, base_url)
+        self._download_locks: dict[str, asyncio.Lock] = {}
+        self._album_download_locks: dict[str, asyncio.Lock] = {}
+        self._download_semaphore = asyncio.Semaphore(4)
+        self._sync_after_download = bool(self.config.get_value(CONF_SYNC_AFTER_DOWNLOAD))
+        self._sync_provider_ids = list(self.config.get_value(CONF_SYNC_PROVIDERS) or [])
+        self._sync_delay_seconds = (
+            _parse_int(self.config.get_value(CONF_SYNC_DELAY_SECONDS)) or DEFAULT_SYNC_DELAY_SECONDS
+        )
+
+    @property
+    def is_streaming_provider(self) -> bool:
+        """Downloaded tracks become local files, so this behaves like a local provider."""
+        return False
+
+    # ---------------------------------------------------------------------
+    # search
+    # ---------------------------------------------------------------------
+
+    async def search(
+        self,
+        search_query: str,
+        media_types: list[MediaType],
+        limit: int = 5,
+    ) -> SearchResults:
+        """Perform search on musicprovider."""
+        self.logger.debug("Search %r for media_types=%s limit=%s", search_query, media_types, limit)
+        results = SearchResults()
+        if MediaType.TRACK in media_types:
+            try:
+                songs = await self._client.search_songs(search_query)
+            except DowntifyError as exc:
+                self.logger.warning("Song search failed: %s", exc)
+                songs = []
+            results.tracks = [
+                self._song_to_track(song) for song in songs if song.get("song_id")
+            ][:limit]
+        if MediaType.ALBUM in media_types:
+            try:
+                albums = await self._client.search_albums(search_query)
+            except DowntifyError as exc:
+                self.logger.warning("Album search failed: %s", exc)
+                albums = []
+            results.albums = [
+                self._album_summary_to_album(album) for album in albums if album.get("album_id")
+            ][:limit]
+        if MediaType.ARTIST in media_types:
+            try:
+                artists = await self._client.search_artists(search_query)
+            except DowntifyError as exc:
+                self.logger.warning("Artist search failed: %s", exc)
+                artists = []
+            results.artists = [
+                self._artist_summary_to_artist(artist)
+                for artist in artists
+                if artist.get("name")
+            ][:limit]
+        self.logger.debug(
+            "Search %r returned %d track(s), %d album(s), %d artist(s)",
+            search_query,
+            len(results.tracks),
+            len(results.albums),
+            len(results.artists),
+        )
+        return results
+
+    # ---------------------------------------------------------------------
+    # library
+    # ---------------------------------------------------------------------
+
+    async def get_library_tracks(self) -> AsyncGenerator[Track]:
+        """Retrieve library (= previously downloaded) tracks from the provider."""
+        index = await self._tracks_index()
+        for song in index.values():
+            if not song.get("relative_path"):
+                continue
+            yield self._song_to_track(song, relative_path=song["relative_path"], in_library=True)
+
+    async def get_library_albums(self) -> AsyncGenerator[Album]:
+        """Retrieve library (= previously added) albums from the provider."""
+        index = await self._albums_index()
+        for album_id, album in index.items():
+            yield self._album_from_stored(album_id, album)
+
+    async def get_artist(self, prov_artist_id: str) -> Artist:
+        """Get full artist details by id.
+
+        Our artist item_id is simply the artist's display name (see
+        `_artists_from_names`), so the channel id is resolved afresh on
+        every call - no caching here, deliberately: Music Assistant
+        already controls its own metadata-refresh cadence (it's the
+        caller deciding when this needs re-fetching), so caching on our
+        side would just be second-guessing that. Falls back to a bare,
+        image-less Artist if the channel id or its info can't be
+        resolved for any reason, since this must never raise - Music
+        Assistant calls it whenever it refreshes an artist's metadata
+        (e.g. via MusicBrainz/TheAudioDB/Last.fm) for every provider that
+        has a mapping for that artist - including ours, since any
+        track/album of ours always carries one - regardless of whether
+        LIBRARY_ARTISTS is declared. Leaving it unimplemented (the
+        default raises NotImplementedError) breaks that refresh for the
+        artist entirely, not just our own mapping.
+        """
+        fallback = self._artists_from_names([prov_artist_id])[0]
+        channel_id = await self._resolve_artist_channel_id(prov_artist_id)
+        if not channel_id:
+            self.logger.debug(
+                "get_artist(%r): no channel id resolved, using bare fallback", prov_artist_id
+            )
+            return fallback
+        try:
+            info = await self._client.get_artist_info(channel_id)
+        except DowntifyError as exc:
+            self.logger.warning("Artist info fetch failed for %s: %s", prov_artist_id, exc)
+            return fallback
+        if not info.get("name"):
+            self.logger.debug(
+                "get_artist(%r): no info returned for channel %s, using bare fallback",
+                prov_artist_id,
+                channel_id,
+            )
+            return fallback
+        self.logger.debug("get_artist(%r): resolved via channel %s", prov_artist_id, channel_id)
+        return self._artist_info_to_artist(prov_artist_id, info)
+
+    async def get_track(self, prov_track_id: str) -> Track:
+        """Get full track details by id."""
+        tracks_index = await self._tracks_index()
+        stored = tracks_index.get(prov_track_id)
+        if stored and await self._file_exists(stored.get("relative_path")):
+            # already downloaded - serve straight from our own index instead of
+            # resolving it again via Downtify (and, in turn, YouTube Music)
+            self.logger.debug("get_track(%s): served from local index", prov_track_id)
+            return self._song_to_track(
+                stored, relative_path=stored["relative_path"], in_library=True
+            )
+        try:
+            song = await self._client.resolve_track(prov_track_id)
+        except DowntifyError as exc:
+            raise MediaNotFoundError(str(exc)) from exc
+        self.logger.debug("get_track(%s): resolved %r", prov_track_id, song.get("name"))
+        return self._song_to_track(
+            song,
+            relative_path=stored.get("relative_path") if stored else None,
+            in_library=stored is not None,
+        )
+
+    async def get_album(self, prov_album_id: str) -> Album:
+        """Get full album details by id."""
+        songs = await self._cached_album_songs(prov_album_id)
+        if songs is None:
+            try:
+                songs = await self._client.resolve_album_tracks(prov_album_id)
+            except DowntifyError as exc:
+                raise MediaNotFoundError(str(exc)) from exc
+            if not songs:
+                raise MediaNotFoundError(f"Album not found: {prov_album_id}")
+            self.logger.debug(
+                "get_album(%s): resolved %d track(s)", prov_album_id, len(songs)
+            )
+        else:
+            self.logger.debug(
+                "get_album(%s): served from local index (%d track(s))",
+                prov_album_id,
+                len(songs),
+            )
+        albums_index = await self._albums_index()
+        return self._album_from_tracks(
+            prov_album_id, songs, in_library=prov_album_id in albums_index
+        )
+
+    async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
+        """Get album tracks for given album id."""
+        cached_songs = await self._cached_album_songs(prov_album_id)
+        if cached_songs is not None:
+            # already downloaded - serve straight from our own index instead of
+            # resolving it again via Downtify (and, in turn, YouTube Music)
+            self.logger.debug(
+                "get_album_tracks(%s): served from local index (%d track(s))",
+                prov_album_id,
+                len(cached_songs),
+            )
+            return [
+                self._song_to_track(
+                    song,
+                    album_id=prov_album_id,
+                    relative_path=song["relative_path"],
+                    in_library=True,
+                )
+                for song in cached_songs
+            ]
+        try:
+            songs = await self._client.resolve_album_tracks(prov_album_id)
+        except DowntifyError as exc:
+            raise MediaNotFoundError(str(exc)) from exc
+        self.logger.debug(
+            "get_album_tracks(%s): resolved %d track(s)", prov_album_id, len(songs)
+        )
+        tracks_index = await self._tracks_index()
+        track_album_map = await self._track_album_map()
+        map_changed = False
+        tracks: list[Track] = []
+        for song in songs:
+            song_id = str(song.get("song_id") or "")
+            if not song_id:
+                continue
+            if track_album_map.get(song_id) != prov_album_id:
+                track_album_map[song_id] = prov_album_id
+                map_changed = True
+            stored = tracks_index.get(song_id)
+            tracks.append(
+                self._song_to_track(
+                    song,
+                    album_id=prov_album_id,
+                    relative_path=stored.get("relative_path") if stored else None,
+                    in_library=stored is not None,
+                )
+            )
+        if map_changed:
+            await self._save_track_album_map(track_album_map)
+        return tracks
+
+    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
+        """Get a list of all albums for the given artist.
+
+        Deliberately lightweight: only album-level metadata is resolved
+        here, never each release's tracklist (that only happens once the
+        user actually opens a specific album, via the normal
+        `get_album_tracks` path). Resolving every tracklist just to list
+        an artist's discography would mean one extra YouTube Music
+        round-trip per release, turning this into a multi-minute call for
+        a prolific artist.
+
+        Singles are excluded: an artist can easily have dozens of them
+        (promo edits, remixes, one-off collaborations), which clutters this
+        listing far more than it helps - full albums and EPs are what's
+        actually useful to browse/download here.
+        """
+        channel_id = await self._resolve_artist_channel_id(prov_artist_id)
+        if not channel_id:
+            self.logger.debug(
+                "get_artist_albums(%r): no channel id resolved", prov_artist_id
+            )
+            return []
+        try:
+            releases = await self._client.resolve_artist_albums(channel_id)
+        except DowntifyError as exc:
+            raise MediaNotFoundError(str(exc)) from exc
+        albums = [
+            self._album_summary_to_album(release)
+            for release in releases
+            if release.get("album_id") and release.get("release_type") != "Single"
+        ]
+        self.logger.debug(
+            "get_artist_albums(%r): resolved %d album(s) via channel %s",
+            prov_artist_id,
+            len(albums),
+            channel_id,
+        )
+        return albums
+
+    async def get_artist_tracks(self, prov_artist_id: str) -> list[Track]:
+        """Get a list of all tracks for the given artist.
+
+        YouTube Music has no "every track ever released" enumeration
+        (only a "Top songs" shelf) - same data as `get_artist_toptracks`.
+        Implementing this (rather than leaving it unsupported) matters:
+        without it, Music Assistant falls back to enumerating every
+        album via `get_artist_albums` and resolving each one's full
+        tracklist just to answer this - one YouTube Music round-trip per
+        release instead of one total, which for a prolific artist turns
+        opening the artist page into dozens of sequential API calls.
+        """
+        return await self.get_artist_toptracks(prov_artist_id)
+
+    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
+        """Get a list of most popular tracks for the given artist.
+
+        YouTube Music's own "Top songs" shelf preview - a short,
+        already-ranked list, not paginated further.
+        """
+        channel_id = await self._resolve_artist_channel_id(prov_artist_id)
+        if not channel_id:
+            self.logger.debug(
+                "get_artist_toptracks(%r): no channel id resolved", prov_artist_id
+            )
+            return []
+        try:
+            songs = await self._client.get_artist_top_songs(channel_id)
+        except DowntifyError as exc:
+            raise MediaNotFoundError(str(exc)) from exc
+        tracks = [self._song_to_track(song) for song in songs if song.get("song_id")]
+        self.logger.debug(
+            "get_artist_toptracks(%r): resolved %d track(s) via channel %s",
+            prov_artist_id,
+            len(tracks),
+            channel_id,
+        )
+        return tracks
+
+    async def get_artist_topalbums(self, prov_artist_id: str) -> list[Album]:
+        """Get a list of most popular albums for the given artist.
+
+        Sorted by YouTube Music's own "Popularity" order on the artist's
+        discography page (top 5) - for the full discography (every
+        album/single), see `get_artist_albums`.
+        """
+        channel_id = await self._resolve_artist_channel_id(prov_artist_id)
+        if not channel_id:
+            self.logger.debug(
+                "get_artist_topalbums(%r): no channel id resolved", prov_artist_id
+            )
+            return []
+        try:
+            releases = await self._client.get_artist_top_albums(channel_id)
+        except DowntifyError as exc:
+            raise MediaNotFoundError(str(exc)) from exc
+        albums = [
+            self._album_summary_to_album(release)
+            for release in releases
+            if release.get("album_id")
+        ]
+        self.logger.debug(
+            "get_artist_topalbums(%r): resolved %d album(s) via channel %s",
+            prov_artist_id,
+            len(albums),
+            channel_id,
+        )
+        return albums
+
+    async def get_similar_artists(self, prov_artist_id: str, limit: int = 25) -> list[Artist]:
+        """Retrieve a dynamic list of similar artists based on the provided artist.
+
+        YouTube Music's own "Fans might also like" shelf - a short,
+        fixed list (~10), not paginated further, so `limit` only ever
+        trims it down, never expands it.
+        """
+        channel_id = await self._resolve_artist_channel_id(prov_artist_id)
+        if not channel_id:
+            self.logger.debug(
+                "get_similar_artists(%r): no channel id resolved", prov_artist_id
+            )
+            return []
+        try:
+            related = await self._client.get_similar_artists(channel_id)
+        except DowntifyError as exc:
+            raise MediaNotFoundError(str(exc)) from exc
+        artists = [
+            self._artist_summary_to_artist(artist)
+            for artist in related
+            if artist.get("name")
+        ][:limit]
+        self.logger.debug(
+            "get_similar_artists(%r): resolved %d artist(s) via channel %s",
+            prov_artist_id,
+            len(artists),
+            channel_id,
+        )
+        return artists
+
+    async def _resolve_artist_channel_id(self, artist_name: str) -> str | None:
+        """Resolve an artist's display name back to a YouTube Music channel id.
+
+        Our own artist item_id is just the display name (see
+        `_artists_from_names`/`get_artist`), so a channel id lookup is
+        needed before their discography can be resolved. Prefers an exact
+        (case-insensitive) name match; falls back to the top search result
+        otherwise, since search already ranks by relevance.
+        """
+        try:
+            results = await self._client.search_artists(artist_name)
+        except DowntifyError as exc:
+            self.logger.warning("Failed to resolve artist %r: %s", artist_name, exc)
+            return None
+        target = artist_name.strip().lower()
+        for result in results:
+            if str(result.get("name") or "").strip().lower() == target:
+                channel_id = str(result.get("artist_id") or "") or None
+                self.logger.debug(
+                    "Resolved channel id %s for artist %r (exact match)",
+                    channel_id,
+                    artist_name,
+                )
+                return channel_id
+        if results:
+            channel_id = str(results[0].get("artist_id") or "") or None
+            self.logger.debug(
+                "Resolved channel id %s for artist %r (fallback to top search result)",
+                channel_id,
+                artist_name,
+            )
+            return channel_id
+        self.logger.debug("No channel id found for artist %r", artist_name)
+        return None
+
+    async def _cached_album_songs(self, album_id: str) -> list[dict[str, Any]] | None:
+        """Return this album's songs straight from our local cache, if complete.
+
+        Avoids the network round-trip to Downtify (and, in turn, YouTube
+        Music) for an album that's already been resolved and fully
+        downloaded. `_track_album_map` is learned by `get_album_tracks` the
+        first time an album is opened (or played), so this only ever helps
+        on repeat opens - and self-heals via that map's TTL: once it expires,
+        the next open naturally falls back to a fresh live resolution, so a
+        stale/incomplete local copy can't get stuck forever.
+        """
+        track_album_map = await self._track_album_map()
+        song_ids = [sid for sid, aid in track_album_map.items() if aid == album_id]
+        if not song_ids:
+            return None
+        tracks_index = await self._tracks_index()
+        songs: list[dict[str, Any]] = []
+        for song_id in song_ids:
+            entry = tracks_index.get(song_id)
+            if not entry or not await self._file_exists(entry.get("relative_path")):
+                return None
+            songs.append(entry)
+        songs.sort(key=lambda s: _parse_int(s.get("track_number")) or 0)
+        return songs
+
+    async def library_add(self, item: MediaItemType) -> bool:
+        """Add item to provider's library: this is where the actual download happens."""
+        if isinstance(item, Track):
+            try:
+                # Music Assistant's own add_item_to_library already registers this
+                # exact item concurrently with this call, so don't do it a second
+                # time here - just handle the download.
+                await self._ensure_track_downloaded(item.item_id, register_in_library=False)
+            except DowntifyError as exc:
+                self.logger.error("Failed to download track %s: %s", item.item_id, exc)
+                return False
+            return True
+        if isinstance(item, Album):
+            try:
+                songs = await self._client.resolve_album_tracks(item.item_id)
+            except DowntifyError as exc:
+                self.logger.error("Failed to resolve album %s: %s", item.item_id, exc)
+                return False
+            if not songs:
+                return False
+            # Same reasoning as above for the album itself; its tracks are not
+            # covered by that concurrent call though, so those still get
+            # registered (register_album=False only skips the album row).
+            if not await self._download_album_tracks(item.item_id, songs, register_album=False):
+                return False
+            albums_index = await self._albums_index()
+            albums_index[item.item_id] = self._album_to_stored(item)
+            await self._save_albums_index(albums_index)
+            return True
+        return False
+
+    async def library_remove(self, prov_item_id: str, media_type: MediaType) -> bool:
+        """Remove item from provider's library (index only, downloaded file is kept)."""
+        if media_type == MediaType.TRACK:
+            index = await self._tracks_index()
+            if index.pop(prov_item_id, None) is not None:
+                await self._save_tracks_index(index)
+            self.logger.debug("library_remove: track %s removed from index", prov_item_id)
+            return True
+        if media_type == MediaType.ALBUM:
+            index = await self._albums_index()
+            if index.pop(prov_item_id, None) is not None:
+                await self._save_albums_index(index)
+            self.logger.debug("library_remove: album %s removed from index", prov_item_id)
+            return True
+        return False
+
+    # ---------------------------------------------------------------------
+    # playback
+    # ---------------------------------------------------------------------
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Get streamdetails for a track, downloading it first if needed."""
+        if media_type != MediaType.TRACK:
+            raise UnsupportedFeaturedException(f"Unsupported media type: {media_type}")
+        try:
+            entry = await self._ensure_track_downloaded(item_id)
+        except DowntifyError as exc:
+            raise MediaNotFoundError(str(exc)) from exc
+        relative_path = entry["relative_path"]
+        abs_path = self._absolute_path(relative_path)
+        if not await asyncio.to_thread(os.path.isfile, abs_path):
+            raise MediaNotFoundError(f"Downloaded file missing on disk: {relative_path}")
+        size = await asyncio.to_thread(lambda: os.stat(abs_path).st_size)
+        content_type = ContentType.try_parse(Path(relative_path).suffix.lstrip("."))
+        return StreamDetails(
+            provider=self.instance_id,
+            item_id=item_id,
+            audio_format=AudioFormat(content_type=content_type),
+            media_type=MediaType.TRACK,
+            stream_type=StreamType.LOCAL_FILE,
+            duration=_parse_int(entry.get("duration")) or None,
+            size=size,
+            path=abs_path,
+            allow_seek=True,
+            can_seek=True,
+        )
+
+    # ---------------------------------------------------------------------
+    # download / index helpers
+    # ---------------------------------------------------------------------
+
+    def _absolute_path(self, relative_path: str) -> str:
+        return os.path.join(self._library_path, relative_path)
+
+    async def _file_exists(self, relative_path: str | None) -> bool:
+        if not relative_path:
+            return False
+        return await asyncio.to_thread(os.path.isfile, self._absolute_path(relative_path))
+
+    async def _ensure_track_downloaded(
+        self,
+        song_id: str,
+        song: dict[str, Any] | None = None,
+        *,
+        register_in_library: bool = True,
+    ) -> dict[str, Any]:
+        """Ensure the track is downloaded to disk; return its index entry.
+
+        If this track is known to belong to an album (learned from a prior
+        `get_album_tracks` call, e.g. while building a play queue), the whole
+        album is downloaded together instead of just this one track - see
+        `_ensure_album_downloaded`.
+
+        `register_in_library` adds the track to the Music Assistant library
+        on a fresh download, so MA's own (name/artist based) matching can
+        merge it with an equivalent item from another provider - e.g. a
+        filesystem provider that scans the same downloaded file - into a
+        single library entry. Pass False when the caller (`library_add`)
+        already knows Music Assistant is registering this exact item itself.
+        """
+        index = await self._tracks_index()
+        entry = index.get(song_id)
+        if entry and await self._file_exists(entry.get("relative_path")):
+            return entry
+        lock = self._download_locks.setdefault(song_id, asyncio.Lock())
+        async with lock:
+            # re-check now that we hold the lock: another task may have just finished
+            index = await self._tracks_index()
+            entry = index.get(song_id)
+            if entry and await self._file_exists(entry.get("relative_path")):
+                return entry
+            album_id = (await self._track_album_map()).get(song_id)
+            if album_id:
+                entry = await self._ensure_album_downloaded(album_id, song_id)
+                if entry:
+                    return entry
+                # album download failed, or this id wasn't actually part of
+                # it (stale mapping) - fall back to a single-track download
+            if song is None:
+                song = await self._client.resolve_track(song_id)
+            url = song.get("url") or YOUTUBE_WATCH_URL.format(song_id)
+            self.logger.info("Downloading track %r (%s)", song.get("name"), song_id)
+            async with self._download_semaphore:
+                relative_path = await self._client.download(url)
+            self.logger.info("Downloaded track %s -> %s", song_id, relative_path)
+            entry = {**song, "relative_path": relative_path}
+            index = await self._tracks_index()
+            index[song_id] = entry
+            await self._save_tracks_index(index)
+            await self._trigger_configured_sync()
+            if register_in_library:
+                track = self._song_to_track(entry, relative_path=relative_path, in_library=True)
+                await self._register_in_library(track)
+            return entry
+
+    async def _ensure_album_downloaded(
+        self, album_id: str, wanted_song_id: str
+    ) -> dict[str, Any] | None:
+        """Download every track of an album if any of it is missing, then
+        return the index entry for `wanted_song_id`.
+        """
+        try:
+            songs = await self._client.resolve_album_tracks(album_id)
+        except DowntifyError as exc:
+            self.logger.error("Failed to resolve album %s: %s", album_id, exc)
+            return None
+        if not songs:
+            return None
+        await self._download_album_tracks(album_id, songs)
+        tracks_index = await self._tracks_index()
+        return tracks_index.get(wanted_song_id)
+
+    async def _download_album_tracks(
+        self,
+        album_id: str,
+        songs: list[dict[str, Any]],
+        *,
+        register_album: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        """Download every song in `songs` (already resolved for `album_id`) via
+        the whole-album endpoint and update the tracks index.
+
+        Downloading from one shared, already-resolved tracklist keeps every
+        track's metadata (album name/artist, cover, track number) consistent
+        with the specific release the user picked. Downloading tracks one at
+        a time instead re-resolves each video's catalog metadata
+        independently, which can drift to a different release for
+        compilations/"best of" albums that share tracks with other,
+        differently-tagged canonical albums.
+
+        Serialized per album (and skips the download entirely if every track
+        is already on disk) so the two ways this gets triggered - an explicit
+        "add to library" and a playback-triggered download of the same album
+        - can never race each other into two independent download+registration
+        passes. Without this, concurrent passes can each pass MA's
+        library-match check before either has committed its own insert,
+        creating a duplicate library row for the same track.
+
+        Every downloaded track (and, unless `register_album` is False, the
+        album itself) is registered in the Music Assistant library so its own
+        matching can merge these with an equivalent item from another
+        provider - e.g. a filesystem provider that scans the same downloaded
+        file - into a single library entry. Pass `register_album=False` when
+        the caller (`library_add`) already knows Music Assistant is
+        registering the album itself concurrently.
+
+        Returns the (possibly pre-existing) index entries, keyed by song_id,
+        for tracks that are downloaded successfully (failed tracks are simply
+        absent).
+        """
+        lock = self._album_download_locks.setdefault(album_id, asyncio.Lock())
+        async with lock:
+            tracks_index = await self._tracks_index()
+            existing_paths = [
+                (tracks_index.get(str(s.get("song_id") or "")) or {}).get("relative_path")
+                for s in songs
+            ]
+            already_complete = bool(existing_paths) and all(
+                await asyncio.gather(*(self._file_exists(p) for p in existing_paths))
+            )
+            if already_complete:
+                return {
+                    song_id: tracks_index[song_id]
+                    for s in songs
+                    if (song_id := str(s.get("song_id") or "")) in tracks_index
+                }
+            try:
+                song_to_filename = await self._client.download_album(album_id)
+            except DowntifyError as exc:
+                self.logger.error("Failed to download album %s: %s", album_id, exc)
+                return {}
+            tracks_index = await self._tracks_index()
+            updated: dict[str, dict[str, Any]] = {}
+            for song in songs:
+                song_id = str(song.get("song_id") or "")
+                relative_path = song_to_filename.get(song_id)
+                if not song_id or not relative_path:
+                    continue
+                entry = {**song, "relative_path": relative_path}
+                tracks_index[song_id] = entry
+                updated[song_id] = entry
+            if updated:
+                await self._save_tracks_index(tracks_index)
+                await self._trigger_configured_sync()
+            if register_album and updated:
+                await self._register_in_library(
+                    self._album_from_tracks(album_id, songs, in_library=True)
+                )
+            for song_id, entry in updated.items():
+                track = self._song_to_track(
+                    entry,
+                    album_id=album_id,
+                    relative_path=entry["relative_path"],
+                    in_library=True,
+                )
+                await self._register_in_library(track)
+        return updated
+
+    async def _register_in_library(self, item: Track | Album) -> None:
+        """Add a downloaded item to the Music Assistant library.
+
+        Best-effort: lets Music Assistant's own matching (by name/sort_name,
+        falling back to a case-insensitive string compare - see
+        `compare_strings` in music_assistant.helpers.compare) merge this item
+        with an equivalent one added independently by another provider - most
+        commonly a filesystem provider scanning the very same downloaded
+        file - into a single library entry with both provider mappings,
+        instead of two disconnected items. A failure here must never break
+        the download itself.
+        """
+        try:
+            if isinstance(item, Track):
+                await self.mass.music.tracks.add_item_to_library(item)
+            elif isinstance(item, Album):
+                await self.mass.music.albums.add_item_to_library(item)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("Failed to register %r in the library: %s", item.name, exc)
+
+    async def _trigger_configured_sync(self) -> None:
+        """Schedule a delayed, debounced library sync of the configured provider(s).
+
+        Best-effort only: a failure here must never break the download itself,
+        it just means the other provider's library won't refresh via this
+        path (it will still pick up the new file(s) on its own next scheduled
+        sync).
+
+        The sync isn't fired immediately: doing so races the other
+        provider's own library scan against ours: both may end up trying to
+        match/insert the very same, just-downloaded tracks into the library
+        at essentially the same moment, and Music Assistant's own
+        match-then-insert sequence isn't atomic against that, occasionally
+        producing duplicate or dropped entries. Waiting `_sync_delay_seconds`
+        lets our own writes fully settle first. The wait is scheduled as a
+        single debounced background task (same task_id, abort_existing=True)
+        so a burst of several downloads in a row still only triggers one
+        sync, timed from the last one - not one overlapping sync per
+        download.
+        """
+        if not self._sync_after_download or not self._sync_provider_ids:
+            return
+        self.mass.create_task(
+            self._delayed_sync(),
+            task_id=f"downtify_sync_trigger_{self.instance_id}",
+            abort_existing=True,
+        )
+
+    async def _delayed_sync(self) -> None:
+        await asyncio.sleep(self._sync_delay_seconds)
+        try:
+            await self.mass.music.start_sync(
+                media_types=[MediaType.TRACK, MediaType.ALBUM],
+                providers=list(self._sync_provider_ids),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning(
+                "Failed to trigger sync of configured provider(s) %s: %s",
+                self._sync_provider_ids,
+                exc,
+            )
+
+    async def _tracks_index(self) -> dict[str, dict[str, Any]]:
+        return dict(
+            await self.cache.get(
+                _INDEX_KEY, provider=self.instance_id, category=_CACHE_CATEGORY_TRACKS, default={}
+            )
+        )
+
+    async def _save_tracks_index(self, index: dict[str, dict[str, Any]]) -> None:
+        await self.cache.set(
+            _INDEX_KEY,
+            index,
+            expiration=_INDEX_EXPIRATION,
+            provider=self.instance_id,
+            category=_CACHE_CATEGORY_TRACKS,
+            persistent=True,
+        )
+
+    async def _track_album_map(self) -> dict[str, str]:
+        return dict(
+            await self.cache.get(
+                _INDEX_KEY,
+                provider=self.instance_id,
+                category=_CACHE_CATEGORY_TRACK_ALBUM_MAP,
+                default={},
+            )
+        )
+
+    async def _save_track_album_map(self, mapping: dict[str, str]) -> None:
+        await self.cache.set(
+            _INDEX_KEY,
+            mapping,
+            expiration=_TRACK_ALBUM_MAP_EXPIRATION,
+            provider=self.instance_id,
+            category=_CACHE_CATEGORY_TRACK_ALBUM_MAP,
+        )
+
+    async def _albums_index(self) -> dict[str, dict[str, Any]]:
+        return dict(
+            await self.cache.get(
+                _INDEX_KEY, provider=self.instance_id, category=_CACHE_CATEGORY_ALBUMS, default={}
+            )
+        )
+
+    async def _save_albums_index(self, index: dict[str, dict[str, Any]]) -> None:
+        await self.cache.set(
+            _INDEX_KEY,
+            index,
+            expiration=_INDEX_EXPIRATION,
+            provider=self.instance_id,
+            category=_CACHE_CATEGORY_ALBUMS,
+            persistent=True,
+        )
+
+    # ---------------------------------------------------------------------
+    # model mapping helpers
+    # ---------------------------------------------------------------------
+
+    def _album_type(self, value: str | None) -> AlbumType:
+        if not value:
+            return AlbumType.UNKNOWN
+        try:
+            return AlbumType(value.strip().lower())
+        except ValueError:
+            return AlbumType.UNKNOWN
+
+    def _artists_from_names(self, names: list[str]) -> list[Artist]:
+        clean_names = [n.strip() for n in names if n and n.strip()] or ["Unknown Artist"]
+        artists = []
+        for name in clean_names:
+            # The artist's display name doubles as its item_id (rather than a
+            # lossy slug) specifically so get_artist() can rebuild the exact
+            # same Artist object from just the id, with no stored lookup or
+            # network round-trip needed.
+            artist_id = name
+            artists.append(
+                Artist(
+                    item_id=artist_id,
+                    provider=self.instance_id,
+                    name=name,
+                    provider_mappings={
+                        ProviderMapping(
+                            item_id=artist_id,
+                            provider_domain=self.domain,
+                            provider_instance=self.instance_id,
+                            available=True,
+                        )
+                    },
+                )
+            )
+        return artists
+
+    def _artist_summary_to_artist(self, artist: dict[str, Any]) -> Artist:
+        """Build an Artist from a search-result summary (name + cover_url).
+
+        Only used for search results: unlike `_artists_from_names`, this
+        carries the thumbnail YouTube Music's own artist search already
+        returns for free. `item_id` is still the display name, same as
+        everywhere else, so this Artist merges correctly with the plain
+        name-only one `get_artist`/`_artists_from_names` would otherwise
+        rebuild for the same artist.
+        """
+        name = str(artist.get("name") or "").strip() or "Unknown Artist"
+        return Artist(
+            item_id=name,
+            provider=self.instance_id,
+            name=name,
+            metadata=MediaItemMetadata(images=self._image_from_cover(artist.get("cover_url"))),
+            provider_mappings={
+                ProviderMapping(
+                    item_id=name,
+                    provider_domain=self.domain,
+                    provider_instance=self.instance_id,
+                    available=True,
+                )
+            },
+        )
+
+    def _artist_info_to_artist(self, prov_artist_id: str, info: dict[str, Any]) -> Artist:
+        """Build an Artist from `get_artist_info`'s full profile data
+        (thumbnail + bio) - the richer counterpart to
+        `_artist_summary_to_artist` (search results only carry a
+        thumbnail, never a bio).
+
+        `item_id`/`name` are kept as `prov_artist_id` (not `info["name"]`)
+        so this always matches the identity Music Assistant already knows
+        this artist by, even in the unlikely case YouTube Music's own
+        casing/spelling differs slightly.
+        """
+        return Artist(
+            item_id=prov_artist_id,
+            provider=self.instance_id,
+            name=prov_artist_id,
+            metadata=MediaItemMetadata(
+                images=self._image_from_cover(info.get("cover_url")),
+                description=info.get("description") or None,
+            ),
+            provider_mappings={
+                ProviderMapping(
+                    item_id=prov_artist_id,
+                    provider_domain=self.domain,
+                    provider_instance=self.instance_id,
+                    available=True,
+                )
+            },
+        )
+
+    def _artists_from_song(self, song: dict[str, Any]) -> list[Artist]:
+        names = song.get("artists")
+        if not names and song.get("artist"):
+            names = [song["artist"]]
+        return self._artists_from_names(list(names or []))
+
+    def _image_from_cover(self, cover_url: str | None) -> UniqueList[MediaItemImage] | None:
+        if not cover_url:
+            return None
+        return UniqueList([
+            MediaItemImage(
+                type=ImageType.THUMB,
+                path=cover_url,
+                provider=self.instance_id,
+                remotely_accessible=True,
+            )
+        ])
+
+    def _song_to_track(
+        self,
+        song: dict[str, Any],
+        *,
+        album_id: str | None = None,
+        relative_path: str | None = None,
+        in_library: bool = False,
+    ) -> Track:
+        song_id = str(song.get("song_id") or "")
+        album: ItemMapping | None = None
+        album_name = song.get("album_name")
+        if album_id and album_name:
+            album = ItemMapping(
+                item_id=album_id,
+                provider=self.instance_id,
+                name=album_name,
+                media_type=MediaType.ALBUM,
+            )
+        content_type = ContentType.UNKNOWN
+        if relative_path:
+            content_type = ContentType.try_parse(Path(relative_path).suffix.lstrip("."))
+        track_number = _parse_int(song.get("track_number")) or 0
+        # Split a "(Live)"/"(Remastered ...)"/etc. suffix out of the title into
+        # its own version field using Music Assistant's own parsing rules -
+        # the exact same helper filesystem_local (and most built-in
+        # providers) use. Without this, a track like "Intro (live)" here
+        # would never match "Intro" + version "Live" as scanned by a
+        # filesystem provider from the very same downloaded file, since
+        # cross-provider track matching compares name and version separately.
+        name, version = parse_title_and_version(
+            song.get("name") or "Unknown Track", _release_type_version_hint(song)
+        )
+        return Track(
+            item_id=song_id,
+            provider=self.instance_id,
+            name=name,
+            version=version,
+            duration=_parse_int(song.get("duration")) or 0,
+            artists=UniqueList(self._artists_from_song(song)),
+            album=album,
+            track_number=track_number,
+            # Downtify only ever handles single-disc releases and tags files
+            # accordingly (disc=1 whenever a track number is known - see
+            # downtify/downloader.py). Matching that here matters for more
+            # than display: Music Assistant's cross-provider track matching
+            # requires disc_number to be known and equal on both sides
+            # alongside track_number, so leaving this at the default 0 would
+            # stop this track from ever merging with the same recording
+            # scanned by another provider (e.g. a filesystem provider
+            # reading the same downloaded file).
+            disc_number=1 if track_number else 0,
+            metadata=MediaItemMetadata(
+                explicit=bool(song.get("explicit")),
+                images=self._image_from_cover(song.get("cover_url")),
+                release_date=_parse_release_date(song.get("release_date") or song.get("year")),
+            ),
+            provider_mappings={
+                ProviderMapping(
+                    item_id=song_id,
+                    provider_domain=self.domain,
+                    provider_instance=self.instance_id,
+                    available=True,
+                    in_library=in_library or None,
+                    audio_format=AudioFormat(content_type=content_type),
+                )
+            },
+        )
+
+    def _album_summary_to_album(self, album: dict[str, Any]) -> Album:
+        album_id = str(album.get("album_id") or "")
+        # split any "(Deluxe)"/"(Live)"/etc. suffix into its own version field,
+        # the same way filesystem_local parses a scanned album's name - see
+        # the longer explanation in _song_to_track.
+        name, version = parse_title_and_version(album.get("name") or "Unknown Album")
+        return Album(
+            item_id=album_id,
+            provider=self.instance_id,
+            name=name,
+            version=version,
+            artists=UniqueList(self._artists_from_names(list(album.get("artists") or []))),
+            year=_parse_int(album.get("year")),
+            album_type=self._album_type(album.get("release_type")),
+            metadata=MediaItemMetadata(
+                explicit=bool(album.get("explicit")),
+                images=self._image_from_cover(album.get("cover_url")),
+            ),
+            provider_mappings={
+                ProviderMapping(
+                    item_id=album_id,
+                    provider_domain=self.domain,
+                    provider_instance=self.instance_id,
+                    available=True,
+                )
+            },
+        )
+
+    def _album_from_tracks(
+        self, album_id: str, songs: list[dict[str, Any]], *, in_library: bool = False
+    ) -> Album:
+        first = songs[0]
+        album_artist_raw = str(first.get("album_artist") or "").strip()
+        artist_names = (
+            [a.strip() for a in album_artist_raw.split(",") if a.strip()]
+            if album_artist_raw
+            else list(first.get("artists") or [])
+        )
+        name, version = parse_title_and_version(first.get("album_name") or "Unknown Album")
+        return Album(
+            item_id=album_id,
+            provider=self.instance_id,
+            name=name,
+            version=version,
+            artists=UniqueList(self._artists_from_names(artist_names)),
+            year=_parse_int(str(first.get("year") or first.get("release_date") or "")[:4]),
+            album_type=self._album_type(first.get("release_type")),
+            metadata=MediaItemMetadata(images=self._image_from_cover(first.get("cover_url"))),
+            provider_mappings={
+                ProviderMapping(
+                    item_id=album_id,
+                    provider_domain=self.domain,
+                    provider_instance=self.instance_id,
+                    available=True,
+                    in_library=in_library or None,
+                )
+            },
+        )
+
+    def _album_to_stored(self, album: Album) -> dict[str, Any]:
+        return {
+            "name": album.name,
+            "artists": [a.name for a in album.artists],
+            "cover_url": album.image.path if album.image else None,
+            "year": album.year,
+            "release_type": album.album_type.value,
+        }
+
+    def _album_from_stored(self, album_id: str, stored: dict[str, Any]) -> Album:
+        name, version = parse_title_and_version(stored.get("name") or "Unknown Album")
+        return Album(
+            item_id=album_id,
+            provider=self.instance_id,
+            name=name,
+            version=version,
+            artists=UniqueList(self._artists_from_names(list(stored.get("artists") or []))),
+            year=_parse_int(stored.get("year")),
+            album_type=self._album_type(stored.get("release_type")),
+            metadata=MediaItemMetadata(images=self._image_from_cover(stored.get("cover_url"))),
+            provider_mappings={
+                ProviderMapping(
+                    item_id=album_id,
+                    provider_domain=self.domain,
+                    provider_instance=self.instance_id,
+                    available=True,
+                    in_library=True,
+                )
+            },
+        )
