@@ -1146,10 +1146,20 @@ class DowntifyProvider(MusicProvider):
         album: ItemMapping | None = None
         album_name = song.get("album_name")
         if album_id and album_name:
+            # Split the edition suffix out of the album title here too - see the
+            # longer explanation in _album_summary_to_album. This mapping is what
+            # cross-provider track matching compares against the album of a track
+            # scanned by another provider, and compare_track() gates every one of
+            # its merge branches behind compare_album(), so leaving the raw
+            # "Rated R - Deluxe Edition" here would never match a filesystem
+            # provider's parsed "Rated R" + version "Deluxe Edition" - splitting
+            # the very same downloaded file into two tracks.
+            mapped_album_name, mapped_album_version = parse_title_and_version(album_name)
             album = ItemMapping(
                 item_id=album_id,
                 provider=self.instance_id,
-                name=album_name,
+                name=mapped_album_name,
+                version=mapped_album_version,
                 media_type=MediaType.ALBUM,
             )
         content_type = ContentType.UNKNOWN
