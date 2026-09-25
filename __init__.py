@@ -59,6 +59,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
 
+from music_assistant.helpers.compare import compare_track
 from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.models.music_provider import MusicProvider
 
@@ -106,8 +107,12 @@ _CACHE_CATEGORY_MATCH_ATTEMPTS = 4
 _LIBRARY_MATCH_RETRY_SECONDS = 30 * 24 * 3600
 # pause between items: an artist or album can cost a dozen YouTube Music searches
 _LIBRARY_MATCH_DELAY_SECONDS = 1
-# smallest sets first, so artists and albums aren't stuck behind the long track run
-_LIBRARY_MATCH_MEDIA_TYPES = (MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK)
+# matched one by one through Music Assistant's own (search based) matching.
+# Tracks aren't: see _match_library_album_tracks.
+_LIBRARY_MATCH_MEDIA_TYPES = (MediaType.ARTIST, MediaType.ALBUM)
+# cache key (in _CACHE_CATEGORY_MATCH_ATTEMPTS) for library albums whose tracks
+# were checked against their Downtify tracklist and left some unmatched
+_ALBUM_TRACKS_MATCH_KEY = "album_tracks"
 
 SUPPORTED_FEATURES = {
     ProviderFeature.SEARCH,
@@ -311,6 +316,101 @@ class DowntifyProvider(MusicProvider):
         """Link library artists, albums and tracks without a Downtify mapping."""
         for media_type in _LIBRARY_MATCH_MEDIA_TYPES:
             await self._match_library_items(media_type)
+        await self._match_library_album_tracks()
+
+    async def _match_library_album_tracks(self) -> None:
+        """Link library tracks through the Downtify tracklist of their linked album.
+
+        Matching tracks one search at a time can't work: Downtify's search
+        results carry no album id, and Music Assistant's strict track matching
+        needs the album to match (or a shared ISRC etc.). A linked album's
+        tracklist does carry its album id, and costs one request for the whole
+        album instead of one search per track. Tracks on albums that aren't
+        linked to Downtify are left alone.
+        """
+        albums_ctrl = self.mass.music.albums
+        tracks_ctrl = self.mass.music.tracks
+        attempts: dict[str, float] = dict(
+            await self.cache.get(
+                _ALBUM_TRACKS_MATCH_KEY,
+                provider=self.instance_id,
+                category=_CACHE_CATEGORY_MATCH_ATTEMPTS,
+                default={},
+            )
+        )
+        now = time.time()
+        attempts = {k: v for k, v in attempts.items() if now - v < _LIBRARY_MATCH_RETRY_SECONDS}
+        albums: list[tuple[Album, str]] = []
+        offset = 0
+        while True:
+            page = await albums_ctrl.library_items(limit=500, offset=offset, summary=False)
+            if not page:
+                break
+            offset += len(page)
+            for album in page:
+                if str(album.item_id) in attempts:
+                    continue
+                prov_album_id = next(
+                    (
+                        m.item_id
+                        for m in album.provider_mappings
+                        if m.provider_instance == self.instance_id
+                    ),
+                    None,
+                )
+                if prov_album_id:
+                    albums.append((album, prov_album_id))
+        self.logger.info("Library matching: %d linked album(s) to check for tracks", len(albums))
+        matched = 0
+        try:
+            for album, prov_album_id in albums:
+                try:
+                    library_tracks = [
+                        track
+                        for track in await albums_ctrl.tracks(album.item_id, "library")
+                        if not any(m.provider_domain == self.domain for m in track.provider_mappings)
+                    ]
+                    if not library_tracks:
+                        continue  # nothing left to link, no need to ask Downtify
+                    candidates = await self.get_album_tracks(prov_album_id)
+                except Exception as exc:  # one album failing shouldn't end the run
+                    self.logger.warning(
+                        "Library matching failed for tracks of album %r: %s", album.name, exc
+                    )
+                    attempts[str(album.item_id)] = time.time()
+                    continue
+                unmatched = 0
+                for track in library_tracks:
+                    candidate = next(
+                        (
+                            c
+                            for c in candidates
+                            if compare_track(track, c, strict=True, track_albums=[album])
+                        ),
+                        None,
+                    )
+                    if candidate is None:
+                        unmatched += 1
+                        continue
+                    candidates.remove(candidate)
+                    await tracks_ctrl.add_provider_mappings(
+                        track.item_id, candidate.provider_mappings
+                    )
+                    matched += 1
+                    self.logger.debug("Library matching: linked track %r", track.name)
+                if unmatched:
+                    attempts[str(album.item_id)] = time.time()
+                await asyncio.sleep(_LIBRARY_MATCH_DELAY_SECONDS)
+        finally:
+            # also on cancellation, so a stopped run doesn't redo finished albums
+            await self.cache.set(
+                _ALBUM_TRACKS_MATCH_KEY,
+                attempts,
+                expiration=_LIBRARY_MATCH_RETRY_SECONDS,
+                provider=self.instance_id,
+                category=_CACHE_CATEGORY_MATCH_ATTEMPTS,
+            )
+        self.logger.info("Library matching: linked %d track(s) via album tracklists", matched)
 
     async def _match_library_items(self, media_type: MediaType) -> None:
         """Link library items of one media type to their Downtify counterpart.
@@ -495,6 +595,22 @@ class DowntifyProvider(MusicProvider):
             return self._song_to_track(
                 stored, relative_path=stored["relative_path"], in_library=True
             )
+        # Downtify's own track lookup carries no album (not even its name), and
+        # without one Music Assistant's strict track matching can never link
+        # this track to a library one. When an album tracklist we've resolved
+        # contains the track, take it from there instead: same one request, but
+        # with the album and track number.
+        if album_id := (await self._track_album_map()).get(prov_track_id):
+            try:
+                album_tracks = await self.get_album_tracks(album_id)
+            except MediaNotFoundError:
+                album_tracks = []
+            for track in album_tracks:
+                if track.item_id == prov_track_id:
+                    self.logger.debug(
+                        "get_track(%s): resolved via album %s", prov_track_id, album_id
+                    )
+                    return track
         try:
             song = await self._client.resolve_track(prov_track_id)
         except DowntifyError as exc:
