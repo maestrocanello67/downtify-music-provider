@@ -251,8 +251,24 @@ class DowntifyProvider(MusicProvider):
 
     @property
     def is_streaming_provider(self) -> bool:
-        """Downloaded tracks become local files, so this behaves like a local provider."""
-        return False
+        """Report as a streaming provider so Music Assistant matches library items against it.
+
+        Search and browse are backed by YouTube Music, a catalog far larger than
+        what's been downloaded. MA only tries to link library artists/albums/tracks
+        to streaming providers, so a local-provider flag would hide that catalog
+        from matching.
+        """
+        return True
+
+    @property
+    def supported_media_types(self) -> set[MediaType]:
+        """Include artists, which search/get_artist serve without a library listing.
+
+        MA derives this from the LIBRARY_* features by default, so without the
+        override artists are missing and library artists are never matched
+        against this provider.
+        """
+        return {MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK}
 
     # ---------------------------------------------------------------------
     # search
