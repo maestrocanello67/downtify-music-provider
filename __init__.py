@@ -26,10 +26,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from music_assistant_models.background_task import TaskSchedule
 from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
     AlbumType,
@@ -96,6 +98,16 @@ _INDEX_KEY = "library"
 # the expiration is just a long backstop, not a real TTL.
 _INDEX_EXPIRATION = 10 * 365 * 24 * 3600
 _TRACK_ALBUM_MAP_EXPIRATION = 24 * 3600
+# library item id -> epoch of the last match attempt that found nothing, one
+# cache entry per media type, so the daily library matching task doesn't
+# re-search YouTube Music for every unmatched item each run. Retried once
+# _LIBRARY_MATCH_RETRY_SECONDS passes.
+_CACHE_CATEGORY_MATCH_ATTEMPTS = 4
+_LIBRARY_MATCH_RETRY_SECONDS = 30 * 24 * 3600
+# pause between items: an artist or album can cost a dozen YouTube Music searches
+_LIBRARY_MATCH_DELAY_SECONDS = 1
+# smallest sets first, so artists and albums aren't stuck behind the long track run
+_LIBRARY_MATCH_MEDIA_TYPES = (MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK)
 
 SUPPORTED_FEATURES = {
     ProviderFeature.SEARCH,
@@ -250,6 +262,31 @@ class DowntifyProvider(MusicProvider):
         )
 
     @property
+    def _library_match_task_id(self) -> str:
+        return f"{self.instance_id}_match_library"
+
+    async def loaded_in_mass(self) -> None:
+        """Register the recurring library matching task."""
+        # Music Assistant only matches an item against other providers when
+        # it's added to the library or refreshed by hand, so items already in
+        # the library would otherwise never pick up a Downtify mapping.
+        self.mass.tasks.register_scheduled_task(
+            task_id=self._library_match_task_id,
+            name=f"Match library with {self.name}",
+            handler=self._match_library,
+            schedule=TaskSchedule.daily(hour=3),
+            initial_delay=300,
+            allow_retry=True,
+        )
+
+    async def unload(self, is_removed: bool = False) -> None:
+        """Unregister the library matching task."""
+        await self.mass.tasks.unregister_scheduled_task_and_wait(
+            self._library_match_task_id, clear_persisted_state=is_removed
+        )
+        await super().unload(is_removed)
+
+    @property
     def is_streaming_provider(self) -> bool:
         """Report as a streaming provider so Music Assistant matches library items against it.
 
@@ -269,6 +306,73 @@ class DowntifyProvider(MusicProvider):
         against this provider.
         """
         return {MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK}
+
+    async def _match_library(self) -> None:
+        """Link library artists, albums and tracks without a Downtify mapping."""
+        for media_type in _LIBRARY_MATCH_MEDIA_TYPES:
+            await self._match_library_items(media_type)
+
+    async def _match_library_items(self, media_type: MediaType) -> None:
+        """Link library items of one media type to their Downtify counterpart.
+
+        Uses Music Assistant's own matching (the same one a manual refresh
+        runs), only against this provider. Items that find no match are
+        remembered and skipped until _LIBRARY_MATCH_RETRY_SECONDS passes.
+        """
+        ctrl = self.mass.music.get_controller(media_type)
+        attempts: dict[str, float] = dict(
+            await self.cache.get(
+                media_type.value,
+                provider=self.instance_id,
+                category=_CACHE_CATEGORY_MATCH_ATTEMPTS,
+                default={},
+            )
+        )
+        now = time.time()
+        attempts = {k: v for k, v in attempts.items() if now - v < _LIBRARY_MATCH_RETRY_SECONDS}
+        candidates: list[Artist | Album | Track] = []
+        offset = 0
+        while True:
+            page = await ctrl.library_items(limit=500, offset=offset, summary=False)
+            if not page:
+                break
+            offset += len(page)
+            candidates.extend(
+                item
+                for item in page
+                if str(item.item_id) not in attempts
+                and not any(m.provider_domain == self.domain for m in item.provider_mappings)
+            )
+        self.logger.info("Library matching: %d %s(s) to try", len(candidates), media_type.value)
+        matched = 0
+        try:
+            for item in candidates:
+                try:
+                    mappings = await ctrl.match_provider(item, self)
+                except Exception as exc:  # one item failing shouldn't end the run
+                    self.logger.warning(
+                        "Library matching failed for %s %r: %s", media_type.value, item.name, exc
+                    )
+                    mappings = []
+                if mappings:
+                    await ctrl.add_provider_mappings(item.item_id, mappings)
+                    matched += 1
+                    self.logger.debug("Library matching: linked %s %r", media_type.value, item.name)
+                else:
+                    attempts[str(item.item_id)] = time.time()
+                await asyncio.sleep(_LIBRARY_MATCH_DELAY_SECONDS)
+        finally:
+            # also on cancellation, so a stopped run doesn't redo finished items
+            await self.cache.set(
+                media_type.value,
+                attempts,
+                expiration=_LIBRARY_MATCH_RETRY_SECONDS,
+                provider=self.instance_id,
+                category=_CACHE_CATEGORY_MATCH_ATTEMPTS,
+            )
+        self.logger.info(
+            "Library matching: linked %d of %d %s(s)", matched, len(candidates), media_type.value
+        )
 
     # ---------------------------------------------------------------------
     # search
