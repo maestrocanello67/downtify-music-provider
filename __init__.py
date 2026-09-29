@@ -59,7 +59,8 @@ from music_assistant_models.media_items import (
 from music_assistant_models.streamdetails import StreamDetails
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.helpers.compare import compare_track
+from music_assistant.helpers.compare import compare_strings, compare_track
+from music_assistant.helpers.tags import async_parse_tags
 from music_assistant.helpers.util import parse_title_and_version
 from music_assistant.models.music_provider import MusicProvider
 
@@ -113,6 +114,20 @@ _LIBRARY_MATCH_MEDIA_TYPES = (MediaType.ARTIST, MediaType.ALBUM)
 # cache key (in _CACHE_CATEGORY_MATCH_ATTEMPTS) for library albums whose tracks
 # were checked against their Downtify tracklist and left some unmatched
 _ALBUM_TRACKS_MATCH_KEY = "album_tracks"
+
+# album search results whose tracklist is checked for a single-track download
+_ALBUM_LOOKUP_CANDIDATES = 3
+# what a single-track download takes over from its album's tracklist entry:
+# Downtify's own track lookup leaves the album fields blank
+_ALBUM_SONG_FIELDS = (
+    "album_name",
+    "album_artist",
+    "track_number",
+    "album_track_total",
+    "year",
+    "release_date",
+    "release_type",
+)
 
 SUPPORTED_FEATURES = {
     ProviderFeature.SEARCH,
@@ -367,7 +382,11 @@ class DowntifyProvider(MusicProvider):
                 try:
                     library_tracks = [
                         track
-                        for track in await albums_ctrl.tracks(album.item_id, "library")
+                        # in_library_only: otherwise Music Assistant also fetches every
+                        # linked provider's tracklist, ours included, a second time
+                        for track in await albums_ctrl.tracks(
+                            album.item_id, "library", in_library_only=True
+                        )
                         if not any(m.provider_domain == self.domain for m in track.provider_mappings)
                     ]
                     if not library_tracks:
@@ -588,6 +607,17 @@ class DowntifyProvider(MusicProvider):
         """Get full track details by id."""
         tracks_index = await self._tracks_index()
         stored = tracks_index.get(prov_track_id)
+        if stored and not stored.get("name"):
+            # indexed from a blank Downtify response (see resolve_track): repair
+            # the entry from a fresh lookup instead of serving "Unknown Track"
+            try:
+                song = await self._client.resolve_track(prov_track_id)
+            except DowntifyError as exc:
+                raise MediaNotFoundError(str(exc)) from exc
+            stored = {**song, "relative_path": stored.get("relative_path")}
+            tracks_index[prov_track_id] = stored
+            await self._save_tracks_index(tracks_index)
+            self.logger.info("get_track(%s): repaired blank index entry", prov_track_id)
         if stored and await self._file_exists(stored.get("relative_path")):
             # already downloaded - serve straight from our own index instead of
             # resolving it again via Downtify (and, in turn, YouTube Music)
@@ -1035,11 +1065,89 @@ class DowntifyProvider(MusicProvider):
             index = await self._tracks_index()
             index[song_id] = entry
             await self._save_tracks_index(index)
-            await self._trigger_configured_sync()
-            if register_in_library:
-                track = self._song_to_track(entry, relative_path=relative_path, in_library=True)
-                await self._register_in_library(track)
+            # in the background: finding the album costs a search and a tracklist
+            # lookup, which playback of the downloaded file doesn't need to wait for
+            self.mass.create_task(
+                self._link_downloaded_track(song_id, register_track=register_in_library),
+                task_id=f"downtify_link_track_{self.instance_id}_{song_id}",
+            )
             return entry
+
+    async def _link_downloaded_track(self, song_id: str, *, register_track: bool) -> None:
+        """Attach a single-track download to its Downtify album, then register it.
+
+        Downtify's track lookup carries no album, so the registered track had
+        none, and neither it nor its album could be merged with what a
+        filesystem provider scans from the very same file: a duplicate track,
+        and a library album without a Downtify mapping. Downtify does tag the
+        file with the album it picked, so find that album from the tags. Only
+        the album's tracklist is resolved; nothing else gets downloaded.
+
+        Registering the album and track before the configured sync runs lets
+        the filesystem provider's items merge into them, as with album downloads.
+        """
+        index = await self._tracks_index()
+        entry = index.get(song_id)
+        if entry is None:
+            return
+        try:
+            if found := await self._find_album_of_download(song_id, entry):
+                album_id, songs = found
+                album_song = next(s for s in songs if str(s.get("song_id") or "") == song_id)
+                entry = {
+                    **entry,
+                    **{k: album_song[k] for k in _ALBUM_SONG_FIELDS if k in album_song},
+                    "album_id": album_id,
+                }
+                index = await self._tracks_index()
+                index[song_id] = entry
+                await self._save_tracks_index(index)
+                self.logger.debug("Linked downloaded track %s to album %s", song_id, album_id)
+                await self._register_in_library(self._album_from_tracks(album_id, songs))
+        except Exception as exc:  # noqa: BLE001 - the download itself already succeeded
+            self.logger.warning("Failed to find the album of downloaded track %s: %s", song_id, exc)
+        await self._trigger_configured_sync()
+        if register_track:
+            track = self._song_to_track(
+                entry, relative_path=entry["relative_path"], in_library=True
+            )
+            await self._register_in_library(track)
+
+    async def _find_album_of_download(
+        self, song_id: str, entry: dict[str, Any]
+    ) -> tuple[str, list[dict[str, Any]]] | None:
+        """Return the Downtify album (id and tracklist) the downloaded file was tagged with.
+
+        The album must list this very song, so an album that merely shares the
+        name (e.g. Blur's "Leisure" for LEISURE's) is never picked.
+        """
+        tags = await async_parse_tags(self._absolute_path(entry["relative_path"]))
+        album_artists = tags.album_artists or tags.artists
+        if not tags.album or not album_artists:
+            return None
+        albums = await self._client.search_albums(f"{album_artists[0]} - {tags.album}")
+        candidates = [
+            album
+            for album in albums
+            if album.get("album_id")
+            and compare_strings(str(album.get("name") or ""), tags.album)
+            and any(
+                compare_strings(str(artist), album_artist)
+                for artist in album.get("artists") or []
+                for album_artist in album_artists
+            )
+        ]
+        for album in candidates[:_ALBUM_LOOKUP_CANDIDATES]:
+            songs = await self._client.resolve_album_tracks(str(album["album_id"]))
+            if any(str(s.get("song_id") or "") == song_id for s in songs):
+                return str(album["album_id"]), songs
+        self.logger.debug(
+            "No Downtify album %r by %s lists downloaded track %s",
+            tags.album,
+            album_artists[0],
+            song_id,
+        )
+        return None
 
     async def _ensure_album_downloaded(
         self, album_id: str, wanted_song_id: str
@@ -1124,7 +1232,7 @@ class DowntifyProvider(MusicProvider):
                 relative_path = song_to_filename.get(song_id)
                 if not song_id or not relative_path:
                     continue
-                entry = {**song, "relative_path": relative_path}
+                entry = {**song, "relative_path": relative_path, "album_id": album_id}
                 tracks_index[song_id] = entry
                 updated[song_id] = entry
             if updated:
@@ -1156,6 +1264,11 @@ class DowntifyProvider(MusicProvider):
         instead of two disconnected items. A failure here must never break
         the download itself.
         """
+        if not item.name or item.name == "Unknown Track":
+            # blank metadata would merge this with every other unnamed track;
+            # the configured library sync still picks the file up by its tags
+            self.logger.warning("Not registering %s in the library: no metadata", item.item_id)
+            return
         try:
             if isinstance(item, Track):
                 await self.mass.music.tracks.add_item_to_library(item)
@@ -1380,6 +1493,9 @@ class DowntifyProvider(MusicProvider):
     ) -> Track:
         song_id = str(song.get("song_id") or "")
         album: ItemMapping | None = None
+        # index entries remember the album they were downloaded as part of (or
+        # linked to afterwards), so a track served from the index keeps it
+        album_id = album_id or song.get("album_id")
         album_name = song.get("album_name")
         if album_id and album_name:
             # Split the edition suffix out of the album title here too - see the

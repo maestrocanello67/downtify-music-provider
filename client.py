@@ -97,10 +97,17 @@ class DowntifyClient:
 
     async def resolve_track(self, video_id: str) -> dict[str, Any]:
         """Resolve a YouTube Music video id into full track metadata."""
-        data = await self._get("/api/url", {"url": YOUTUBE_WATCH_URL.format(video_id)})
-        if not isinstance(data, dict) or not data.get("song_id"):
-            raise DowntifyError(f"Could not resolve track {video_id}")
-        return data
+        # Downtify intermittently answers with the song id but an empty name
+        # (and no artists) for a track it resolves fine moments later. Accepting
+        # that would index and register the download as "Unknown Track", which
+        # Music Assistant then merges with every other such track - so retry
+        # once, then fail rather than return blank metadata.
+        for _attempt in range(2):
+            data = await self._get("/api/url", {"url": YOUTUBE_WATCH_URL.format(video_id)})
+            if isinstance(data, dict) and data.get("song_id") and data.get("name"):
+                return data
+            LOGGER.debug("Incomplete metadata for track %s: %s", video_id, data)
+        raise DowntifyError(f"Could not resolve track {video_id}")
 
     async def resolve_album_tracks(self, browse_id: str) -> list[dict[str, Any]]:
         """Resolve a YouTube Music album browse id into its ordered track list."""
