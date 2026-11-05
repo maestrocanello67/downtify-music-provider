@@ -1634,7 +1634,13 @@ class DowntifyProvider(MusicProvider):
             artists=UniqueList(self._artists_from_names(artist_names)),
             year=_parse_int(str(first.get("year") or first.get("release_date") or "")[:4]),
             album_type=self._album_type(first.get("release_type")),
-            metadata=MediaItemMetadata(images=self._image_from_cover(first.get("cover_url"))),
+            metadata=MediaItemMetadata(
+                # None rather than False when no track is flagged: `songs` may be
+                # only the downloaded part of the album, and compare_album() refuses
+                # to merge an explicit album with one that is known not to be
+                explicit=True if any(s.get("explicit") for s in songs) else None,
+                images=self._image_from_cover(first.get("cover_url")),
+            ),
             provider_mappings={
                 ProviderMapping(
                     item_id=album_id,
@@ -1653,6 +1659,7 @@ class DowntifyProvider(MusicProvider):
             "cover_url": album.image.path if album.image else None,
             "year": album.year,
             "release_type": album.album_type.value,
+            "explicit": album.metadata.explicit,
         }
 
     def _album_from_stored(self, album_id: str, stored: dict[str, Any]) -> Album:
@@ -1665,7 +1672,10 @@ class DowntifyProvider(MusicProvider):
             artists=UniqueList(self._artists_from_names(list(stored.get("artists") or []))),
             year=_parse_int(stored.get("year")),
             album_type=self._album_type(stored.get("release_type")),
-            metadata=MediaItemMetadata(images=self._image_from_cover(stored.get("cover_url"))),
+            metadata=MediaItemMetadata(
+                explicit=stored.get("explicit"),
+                images=self._image_from_cover(stored.get("cover_url")),
+            ),
             provider_mappings={
                 ProviderMapping(
                     item_id=album_id,
