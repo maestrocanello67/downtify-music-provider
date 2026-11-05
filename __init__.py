@@ -989,11 +989,10 @@ class DowntifyProvider(MusicProvider):
         if not await asyncio.to_thread(os.path.isfile, abs_path):
             raise MediaNotFoundError(f"Downloaded file missing on disk: {relative_path}")
         size = await asyncio.to_thread(lambda: os.stat(abs_path).st_size)
-        content_type = ContentType.try_parse(Path(relative_path).suffix.lstrip("."))
         return StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
-            audio_format=AudioFormat(content_type=content_type),
+            audio_format=await self._file_audio_format(abs_path),
             media_type=MediaType.TRACK,
             stream_type=StreamType.LOCAL_FILE,
             duration=_parse_int(entry.get("duration")) or None,
@@ -1001,6 +1000,30 @@ class DowntifyProvider(MusicProvider):
             path=abs_path,
             allow_seek=True,
             can_seek=True,
+        )
+
+    async def _file_audio_format(self, abs_path: str) -> AudioFormat:
+        """Return the audio format of a downloaded file, probed from the file itself.
+
+        Music Assistant rates a lossy stream by its bit rate and shows "Quality
+        unknown" without one, and Downtify doesn't report the format it
+        downloads in, so read it from the file.
+        """
+        content_type = ContentType.try_parse(Path(abs_path).suffix.lstrip("."))
+        try:
+            tags = await async_parse_tags(abs_path)
+        except Exception as exc:  # noqa: BLE001 - playback works without it
+            self.logger.debug("Could not probe audio format of %s: %s", abs_path, exc)
+            return AudioFormat(content_type=content_type)
+        probed = {
+            "sample_rate": tags.sample_rate,
+            "bit_depth": tags.bits_per_sample,
+            "channels": tags.channels,
+            "bit_rate": tags.bit_rate,
+        }
+        # a value the probe couldn't read keeps AudioFormat's own default
+        return AudioFormat(
+            content_type=content_type, **{k: v for k, v in probed.items() if v}
         )
 
     # ---------------------------------------------------------------------
