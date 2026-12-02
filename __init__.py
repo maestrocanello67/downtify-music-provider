@@ -115,6 +115,18 @@ _LIBRARY_MATCH_MEDIA_TYPES = (MediaType.ARTIST, MediaType.ALBUM)
 # were checked against their Downtify tracklist and left some unmatched
 _ALBUM_TRACKS_MATCH_KEY = "album_tracks"
 
+# album id -> {"ts", "songs"}: every resolved tracklist, downloaded or not, so
+# reopening an album never waits on YouTube Music. Served even when stale (a
+# refresh then runs in the background); the expiration only bounds the cache.
+_CACHE_CATEGORY_ALBUM_TRACKLISTS = 5
+_ALBUM_TRACKLIST_REFRESH_SECONDS = 7 * 24 * 3600
+_ALBUM_TRACKLIST_EXPIRATION = 180 * 24 * 3600
+# how long opening a *library* album (one another provider already has
+# complete, see _library_album_complete_locally) waits for a live tracklist resolve. Past
+# this, we answer with no tracks - the album opens with its library tracks -
+# and the resolve keeps running in the background to fill the cache above.
+_LIBRARY_ALBUM_TRACKS_BUDGET_SECONDS = 2.0
+
 # album search results whose tracklist is checked for a single-track download
 _ALBUM_LOOKUP_CANDIDATES = 3
 # what a single-track download takes over from its album's tracklist entry:
@@ -275,6 +287,7 @@ class DowntifyProvider(MusicProvider):
         self._download_locks: dict[str, asyncio.Lock] = {}
         self._album_download_locks: dict[str, asyncio.Lock] = {}
         self._download_semaphore = asyncio.Semaphore(4)
+        self._album_resolves: dict[str, asyncio.Task[list[dict[str, Any]]]] = {}
         self._sync_after_download = bool(self.config.get_value(CONF_SYNC_AFTER_DOWNLOAD))
         self._sync_provider_ids = list(self.config.get_value(CONF_SYNC_PROVIDERS) or [])
         self._sync_delay_seconds = (
@@ -301,6 +314,8 @@ class DowntifyProvider(MusicProvider):
 
     async def unload(self, is_removed: bool = False) -> None:
         """Unregister the library matching task."""
+        for task in list(self._album_resolves.values()):
+            task.cancel()
         await self.mass.tasks.unregister_scheduled_task_and_wait(
             self._library_match_task_id, clear_persisted_state=is_removed
         )
@@ -391,7 +406,7 @@ class DowntifyProvider(MusicProvider):
                     ]
                     if not library_tracks:
                         continue  # nothing left to link, no need to ask Downtify
-                    candidates = await self.get_album_tracks(prov_album_id)
+                    candidates = await self._album_tracks(prov_album_id)
                 except Exception as exc:  # one album failing shouldn't end the run
                     self.logger.warning(
                         "Library matching failed for tracks of album %r: %s", album.name, exc
@@ -632,7 +647,7 @@ class DowntifyProvider(MusicProvider):
         # with the album and track number.
         if album_id := (await self._track_album_map()).get(prov_track_id):
             try:
-                album_tracks = await self.get_album_tracks(album_id)
+                album_tracks = await self._album_tracks(album_id)
             except MediaNotFoundError:
                 album_tracks = []
             for track in album_tracks:
@@ -657,7 +672,7 @@ class DowntifyProvider(MusicProvider):
         songs = await self._cached_album_songs(prov_album_id)
         if songs is None:
             try:
-                songs = await self._client.resolve_album_tracks(prov_album_id)
+                songs = await self._album_songs(prov_album_id)
             except DowntifyError as exc:
                 raise MediaNotFoundError(str(exc)) from exc
             if not songs:
@@ -696,12 +711,33 @@ class DowntifyProvider(MusicProvider):
                 )
                 for song in cached_songs
             ]
+        return await self._album_tracks(prov_album_id, fast=True)
+
+    async def _album_tracks(self, prov_album_id: str, *, fast: bool = False) -> list[Track]:
+        """Album tracks from the tracklist cache or a live resolve.
+
+        With `fast` (Music Assistant opening an album) and an album the library
+        already has complete from another provider, a slow live resolve is cut off
+        after _LIBRARY_ALBUM_TRACKS_BUDGET_SECONDS and answered with no tracks,
+        so the album shows its library tracks right away.
+        """
+        budget = None
+        if fast and await self._library_album_complete_locally(prov_album_id):
+            budget = _LIBRARY_ALBUM_TRACKS_BUDGET_SECONDS
         try:
-            songs = await self._client.resolve_album_tracks(prov_album_id)
+            songs = await self._album_songs(prov_album_id, budget=budget)
         except DowntifyError as exc:
             raise MediaNotFoundError(str(exc)) from exc
+        if songs is None:
+            self.logger.info(
+                "get_album_tracks(%s): no answer within %.1fs, showing library tracks "
+                "only; the tracklist is still being resolved in the background",
+                prov_album_id,
+                budget,
+            )
+            return []
         self.logger.debug(
-            "get_album_tracks(%s): resolved %d track(s)", prov_album_id, len(songs)
+            "get_album_tracks(%s): %d track(s)", prov_album_id, len(songs)
         )
         tracks_index = await self._tracks_index()
         track_album_map = await self._track_album_map()
@@ -899,6 +935,102 @@ class DowntifyProvider(MusicProvider):
             return channel_id
         self.logger.debug("No channel id found for artist %r", artist_name)
         return None
+
+    async def _album_songs(
+        self, album_id: str, *, budget: float | None = None
+    ) -> list[dict[str, Any]] | None:
+        """An album's tracklist: from the tracklist cache, else resolved live.
+
+        A cached tracklist is returned at once, even a stale one (which then
+        gets refreshed in the background). A live resolve is awaited fully,
+        or at most `budget` seconds: past that, None is returned and the
+        resolve carries on in the background to fill the cache.
+        """
+        cached = await self.cache.get(
+            album_id,
+            provider=self.instance_id,
+            category=_CACHE_CATEGORY_ALBUM_TRACKLISTS,
+        )
+        if cached and cached.get("songs"):
+            if time.time() - float(cached.get("ts") or 0) > _ALBUM_TRACKLIST_REFRESH_SECONDS:
+                self._start_album_resolve(album_id)
+            return list(cached["songs"])
+        task = self._start_album_resolve(album_id)
+        if budget is None:
+            return await asyncio.shield(task)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), budget)
+        except TimeoutError:
+            return None
+
+    def _start_album_resolve(self, album_id: str) -> asyncio.Task[list[dict[str, Any]]]:
+        """Resolve an album's tracklist into the cache, one resolve per album at a time."""
+        if (task := self._album_resolves.get(album_id)) is not None:
+            return task
+
+        async def _resolve() -> list[dict[str, Any]]:
+            songs = await self._client.resolve_album_tracks(album_id)
+            if songs:
+                await self.cache.set(
+                    album_id,
+                    {"ts": time.time(), "songs": songs},
+                    expiration=_ALBUM_TRACKLIST_EXPIRATION,
+                    provider=self.instance_id,
+                    category=_CACHE_CATEGORY_ALBUM_TRACKLISTS,
+                )
+            return songs
+
+        def _done(done: asyncio.Task[list[dict[str, Any]]]) -> None:
+            self._album_resolves.pop(album_id, None)
+            if not done.cancelled() and (exc := done.exception()) is not None:
+                # only reaches anyone when the caller stopped waiting (budget/refresh)
+                self.logger.debug("Background resolve of album %s failed: %s", album_id, exc)
+
+        task = asyncio.get_running_loop().create_task(_resolve())
+        task.add_done_callback(_done)
+        self._album_resolves[album_id] = task
+        return task
+
+    async def _library_album_complete_locally(self, album_id: str) -> bool:
+        """Whether Music Assistant already has this whole album from another provider
+        (e.g. local files), so it can be shown without our tracklist.
+
+        The album's real size is known when tracks of it were downloaded through
+        us (`album_track_total` in the tracks index). Otherwise the local track
+        numbers decide: at least 2 tracks, numbered 1..N on every disc with no
+        gap. A lone single or a partial download isn't complete, and must wait
+        for the full tracklist.
+        """
+        try:
+            library_album = await self.mass.music.albums.get_library_item_by_prov_id(
+                album_id, self.instance_id
+            )
+            if not library_album:
+                return False
+            library_tracks = await self.mass.music.albums.get_library_album_tracks(
+                library_album.item_id
+            )
+        except Exception:  # noqa: BLE001 - only decides whether to apply the time budget
+            return False
+        local_tracks = [
+            track
+            for track in library_tracks
+            if any(m.provider_instance != self.instance_id for m in track.provider_mappings)
+        ]
+        known_totals = [
+            total
+            for entry in (await self._tracks_index()).values()
+            if entry.get("album_id") == album_id
+            and (total := _parse_int(entry.get("album_track_total")))
+        ]
+        if known_totals:
+            return len(local_tracks) >= max(known_totals)
+        if len(local_tracks) < 2:
+            return False
+        discs: dict[int, set[int]] = {}
+        for track in local_tracks:
+            discs.setdefault(track.disc_number or 1, set()).add(track.track_number)
+        return all(numbers == set(range(1, max(numbers) + 1)) for numbers in discs.values())
 
     async def _cached_album_songs(self, album_id: str) -> list[dict[str, Any]] | None:
         """Return this album's songs straight from our local cache, if complete.
